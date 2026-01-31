@@ -6,24 +6,6 @@ set -euo pipefail
 # rsync -> staging -> tar archive to RAID mount
 # -----------------------------
 
-# Nicer whiptail colors (less 1997)
-export NEWT_COLORS='
-root=white,black
-border=white,black
-window=white,black
-shadow=black,black
-title=yellow,black
-textbox=white,black
-button=black,white
-actbutton=white,blue
-checkbox=white,black
-actcheckbox=white,blue
-entry=white,black
-label=white,black
-listbox=white,black
-actsellistbox=white,blue
-'
-
 umask 077
 
 LOG_FILE="/var/log/server-backup.log"
@@ -56,6 +38,9 @@ INC_DOCKER_DATA="no"       # /var/lib/docker (OFF by default)
 # Sensitive toggle
 INCLUDE_PRIVATE_KEYS="no"  # if no, we exclude known private key patterns from /etc/ssh and home
 
+# Max file size (GB) before prompting — files larger than this trigger a y/n prompt
+MAX_FILE_GB="7"
+
 # Exclusions (common junk)
 DEFAULT_EXCLUDES=(
   "/proc/*" "/sys/*" "/dev/*" "/run/*" "/tmp/*"
@@ -63,6 +48,13 @@ DEFAULT_EXCLUDES=(
   "/swapfile" "/lost+found"
   "/home/*/.cache/*" "/home/*/Downloads/*" "/home/*/.local/share/Trash/*"
   "/home/*/node_modules/*" "/home/*/.npm/*" "/home/*/.cargo/registry/*"
+)
+
+# LLM / AI model files (typically huge, not useful in server backups)
+LLM_EXCLUDES=(
+  "*.gguf" "*.ggml" "*.bin" "*.safetensors" "*.pt" "*.pth"
+  "*.onnx" "*.pb" "*.h5" "*.hdf5" "*.tflite" "*.mlmodel"
+  "*.llamafile"
 )
 
 EXTRA_EXCLUDES=()
@@ -84,119 +76,67 @@ need_root() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
-# ---------- UI helpers (whiptail if available, else text) ----------
-USE_WHIPTAIL="no"
-if have whiptail; then USE_WHIPTAIL="yes"; fi
+# ---------- UI helpers (text-based) ----------
 
 ui_msg() {
-  if [[ "$USE_WHIPTAIL" == "yes" ]]; then
-    whiptail --title "Backup Wizard" --msgbox "$1" 12 72
-  else
-    echo -e "\n$1\n"
-    read -r -p "Press Enter to continue..."
-  fi
+  echo -e "\n$1\n" >&2
+  read -r -p "Press Enter to continue..." >&2
 }
 
 ui_yesno() {
   local prompt="$1" default="${2:-yes}"
-  if [[ "$USE_WHIPTAIL" == "yes" ]]; then
-    if [[ "$default" == "yes" ]]; then
-      whiptail --title "Backup Wizard" --yesno "$prompt" 12 72
-    else
-      whiptail --title "Backup Wizard" --yesno "$prompt" 12 72 --defaultno
-    fi
-  else
-    local yn
-    while true; do
-      read -r -p "$prompt (y/n) [${default:0:1}]: " yn || true
-      yn="${yn:-${default:0:1}}"
-      case "$yn" in
-        y|Y) return 0 ;;
-        n|N) return 1 ;;
-      esac
-    done
-  fi
+  local yn
+  while true; do
+    read -r -p "$prompt (y/n) [${default:0:1}]: " yn || true
+    yn="${yn:-${default:0:1}}"
+    case "$yn" in
+      y|Y) return 0 ;;
+      n|N) return 1 ;;
+    esac
+  done
 }
 
 ui_input() {
   local prompt="$1" default="${2:-}"
-  if [[ "$USE_WHIPTAIL" == "yes" ]]; then
-    local tmpfile result
-    tmpfile="$(mktemp)"
-    if whiptail --title "Backup Wizard" --inputbox "$prompt" 12 72 "$default" 2>"$tmpfile"; then
-      result="$(<"$tmpfile")"
-    else
-      result="$default"
-    fi
-    rm -f "$tmpfile"
-    echo "$result"
-  else
-    read -r -p "$prompt [$default]: " val || true
-    echo "${val:-$default}"
-  fi
+  read -r -p "$prompt [$default]: " val || true
+  echo "${val:-$default}"
 }
 
 ui_menu() {
   local title="$1" prompt="$2"; shift 2
-  if [[ "$USE_WHIPTAIL" == "yes" ]]; then
-    local tmpfile result
-    tmpfile="$(mktemp)"
-    if whiptail --title "$title" --menu "$prompt" 18 78 10 "$@" 2>"$tmpfile"; then
-      result="$(<"$tmpfile")"
-    else
-      result=""
-    fi
-    rm -f "$tmpfile"
-    echo "$result"
-  else
-    echo -e "\n$title\n$prompt\n"
-    local i=1
-    local tags=()
-    while [[ $# -gt 0 ]]; do
-      local tag="$1"; local item="$2"
-      echo "  $i) $tag - $item"
-      tags+=("$tag")
-      shift 2
-      ((i++))
-    done
-    local sel
-    read -r -p "Choose number: " sel
-    echo "${tags[$((sel-1))]:-}"
-  fi
+  echo -e "\n$title\n$prompt\n" >&2
+  local i=1
+  local tags=()
+  while [[ $# -gt 0 ]]; do
+    local tag="$1"; local item="$2"
+    echo "  $i) $tag - $item" >&2
+    tags+=("$tag")
+    shift 2
+    ((i++))
+  done
+  local sel
+  read -r -p "Choose number: " sel
+  echo "${tags[$((sel-1))]:-}"
 }
 
 ui_checklist() {
   local title="$1" prompt="$2"; shift 2
-  if [[ "$USE_WHIPTAIL" == "yes" ]]; then
-    local tmpfile result
-    tmpfile="$(mktemp)"
-    if whiptail --title "$title" --checklist "$prompt" 22 86 14 "$@" 2>"$tmpfile"; then
-      result="$(<"$tmpfile")"
-    else
-      result=""
-    fi
-    rm -f "$tmpfile"
-    echo "$result"
-  else
-    # Simple text fallback: user types comma-separated keys
-    echo -e "\n$title\n$prompt\n"
-    local keys=()
-    local defaults=()
-    while [[ $# -gt 0 ]]; do
-      local key="$1"; local label="$2"; local status="$3"
-      echo "  - $key: $label (default: $status)"
-      keys+=("$key")
-      if [[ "$status" == "ON" ]]; then defaults+=("$key"); fi
-      shift 3
-    done
-    local def_str
-    def_str="$(IFS=,; echo "${defaults[*]}")"
-    read -r -p "Enter keys (comma-separated) [$def_str]: " sel
-    sel="${sel:-$def_str}"
-    # Return space-separated in whiptail-like quoted format
-    sel="${sel//,/ }"
-    echo "$sel"
-  fi
+  echo -e "\n$title\n$prompt\n" >&2
+  local keys=()
+  local defaults=()
+  while [[ $# -gt 0 ]]; do
+    local key="$1"; local label="$2"; local status="$3"
+    echo "  - $key: $label (default: $status)" >&2
+    keys+=("$key")
+    if [[ "$status" == "ON" ]]; then defaults+=("$key"); fi
+    shift 3
+  done
+  local def_str
+  def_str="$(IFS=,; echo "${defaults[*]}")"
+  read -r -p "Enter keys (comma-separated) [$def_str]: " sel
+  sel="${sel:-$def_str}"
+  sel="${sel//,/ }"
+  echo "$sel"
 }
 
 # ---------- Detection ----------
@@ -359,7 +299,7 @@ build_sources() {
 }
 
 build_excludes() {
-  local ex=("${DEFAULT_EXCLUDES[@]}" "${EXTRA_EXCLUDES[@]}")
+  local ex=("${DEFAULT_EXCLUDES[@]}" "${LLM_EXCLUDES[@]}" "${EXTRA_EXCLUDES[@]}")
 
   if [[ "$INCLUDE_PRIVATE_KEYS" == "no" ]]; then
     # Common private key patterns (not perfect, but helps)
@@ -421,6 +361,30 @@ run_backup() {
 
   log "Rsync sources:"
   printf "  %s\n" "${sources[@]}" | tee -a "$LOG_FILE" >/dev/null
+
+  # Scan for large files (> MAX_FILE_GB) and ask before including
+  local max_bytes=$(( MAX_FILE_GB * 1024 * 1024 * 1024 ))
+  log "Scanning for files larger than ${MAX_FILE_GB}GB..."
+  local large_files_excluded=()
+  for src in "${sources[@]}"; do
+    [[ -e "$src" ]] || continue
+    while IFS= read -r bigfile; do
+      [[ -z "$bigfile" ]] && continue
+      local size_hr
+      size_hr="$(du -h "$bigfile" 2>/dev/null | cut -f1)"
+      if ui_yesno "Large file found: $bigfile ($size_hr) — include in backup?" "no"; then
+        log "Including large file: $bigfile"
+      else
+        log "Excluding large file: $bigfile"
+        large_files_excluded+=("$bigfile")
+      fi
+    done < <(find "$src" -xdev -type f -size +"${max_bytes}c" 2>/dev/null || true)
+  done
+
+  # Add user-rejected large files to the excludes file
+  if [[ ${#large_files_excluded[@]} -gt 0 ]]; then
+    printf "%s\n" "${large_files_excluded[@]}" >>"$excl_file"
+  fi
 
   log "Rsync to staging: $stage_dir"
   # Copy each source into a mirrored folder structure inside stage
@@ -514,7 +478,7 @@ configure() {
   INC_SYSTEMD="no"; INC_CRON="no"; INC_NETPLAN="no"; INC_UFW="no"; INC_VARWWW="no"
   INC_HOME="no"; INC_ROOT_HOME="no"; INC_DOCKER_META="no"; INC_DOCKER_DATA="no"
 
-  # whiptail returns quoted items like "INC_ETC" "INC_HOME"
+  # Normalize: strip any quotes from selected keys
   selected="${selected//\"/}"
   for key in $selected; do
     case "$key" in
@@ -619,16 +583,8 @@ main_menu() {
         ;;
       LOG)
         if [[ -f "$LOG_FILE" ]]; then
-          if [[ "$USE_WHIPTAIL" == "yes" ]]; then
-            local tmplog
-            tmplog="$(mktemp)"
-            tail -n 60 "$LOG_FILE" > "$tmplog"
-            whiptail --title "Last log lines" --textbox "$tmplog" 22 90 || true
-            rm -f "$tmplog"
-          else
-            tail -n 60 "$LOG_FILE"
-            read -r -p "Press Enter..."
-          fi
+          tail -n 60 "$LOG_FILE"
+          read -r -p "Press Enter..."
         else
           ui_msg "No log file yet: $LOG_FILE"
         fi
@@ -650,11 +606,6 @@ if [[ "${1:-}" == "--run" ]]; then
 elif [[ "${1:-}" == "--help" ]]; then
   usage
   exit 0
-fi
-
-# If whiptail missing, suggest install (but still works)
-if [[ "$USE_WHIPTAIL" != "yes" ]]; then
-  log "whiptail not found; using plain prompts."
 fi
 
 main_menu
